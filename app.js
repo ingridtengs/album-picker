@@ -22,6 +22,26 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 const byTime = (a, b) => a.takenAt - b.takenAt || (a.name < b.name ? -1 : 1);
 const plural = (n, w, ws) => `${n} ${n === 1 ? w : (ws || w + 's')}`;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Reliable tap for touch screens. After a swipe, Chrome on Android can swallow the next tap's
+// "click" (it treats it as stopping the swipe). So on touch we act when the finger lifts off the
+// button; mouse and keyboard still use the normal click. Each tap runs the action once.
+function tap(fn) {
+  let down = null, firedAt = 0;
+  return {
+    onpointerdown: e => { down = { id: e.pointerId, x: e.clientX, y: e.clientY }; },
+    onpointerup: e => {
+      if (!down || e.pointerId !== down.id) return;
+      const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y) > 12;
+      down = null;
+      if (moved || e.pointerType === 'mouse' || e.currentTarget.disabled) return;
+      firedAt = Date.now(); fn(e);
+    },
+    onpointercancel: () => { down = null; },
+    // stop Chrome's own late click, so it can't land on whatever is underneath after the action
+    ontouchend: e => { if (Date.now() - firedAt < 800 && e.cancelable) e.preventDefault(); },
+    onclick: e => { if (Date.now() - firedAt < 800) return; fn(e); },
+  };
+}
 
 // ---------- storage ----------
 let dbp;
@@ -196,18 +216,22 @@ async function importFiles(files, opts, onProgress) {
     try {
       const info = await processFile(f);
       const data = new Blob([await f.arrayBuffer()], { type: f.type || 'image/jpeg' }); // exact copy of the original bytes
-      const id = uid();
-      const rec = {
+      const key = f.name + '|' + f.size;
+      const old = S.photos.find(x => x.key === key && x.status === 'skip'); // skipped before: bring it back
+      const id = old ? old.id : uid();
+      const fields = {
         id, projectId: p.id, key: f.name + '|' + f.size, name: f.name, type: f.type || 'image/jpeg', size: f.size,
         takenAt: info.taken, batch, status: 'new', simDone: false, compare: !!opts.compare, group: !!opts.group,
-        h1: info.h1, h2: info.h2, w: info.w, h: info.h, addedAt: Date.now(), shared: false,
+        h1: info.h1, h2: info.h2, w: info.w, h: info.h, addedAt: Date.now(), shared: false, purged: false,
       };
+      const rec = old ? Object.assign(old, fields) : fields;
       const t = (await db()).transaction(['photos', 'blobs'], 'readwrite');
       t.objectStore('photos').put(rec);
       t.objectStore('blobs').put(data, 'f:' + id);
       t.objectStore('blobs').put(info.thumb, 't:' + id);
       await done(t);
-      S.photos.push(rec); added++;
+      if (!old) S.photos.push(rec);
+      added++;
     } catch (e) { console.warn('could not read', f.name, e); failed++; }
   }
   onProgress(files.length, files.length);
@@ -361,8 +385,10 @@ screens.project = async (root, { id }) => {
   else primary = { label: 'Add photos', fn: () => pickPhotos(id) };
 
   root.append(h('div', { class: 'top' }, back(), h('div', { class: 'muted', style: 'font-size:13px' }, 'Project'), h('div', { class: 'spacer' })));
+  const strip = h('div', { class: 'strip' }, show.map(x => thumbImg(x.id)), Array(3 - show.length).fill(0).map(() => h('div')));
   root.append(h('div', { class: 'card' },
-    h('div', { class: 'strip' }, show.map(x => thumbImg(x.id)), Array(3 - show.length).fill(0).map(() => h('div'))),
+    keep.length ? h('button', { class: 'stripbtn', 'aria-label': `See all ${keep.length} photos in the album`, onclick: () => go('final', { id }) },
+      strip, h('span', { class: 'striphint' }, `See album (${keep.length}) ›`)) : strip,
     h('div', {}, h('div', { style: 'font-size:22px;font-weight:700' }, p.name),
       h('div', { class: 'sub', style: 'margin-top:4px' }, `${plural(S.photos.length - c.skip, 'photo')} · ${plural(p.batches || 0, 'batch', 'batches')} · works offline`)),
     h('div', { class: 'stats' },
@@ -408,14 +434,26 @@ screens.add = async (root, { id }) => {
   if (!(await openProject(id))) { go('home', {}, true); return; }
   const files = S.pendingFiles || [];
   if (!files.length) { go('project', { id }, true); return; }
-  const have = new Set(S.photos.map(p => p.key)), seen = new Set(), fresh = [];
-  let dup = 0;
-  for (const f of files) { const k = f.name + '|' + f.size; if (have.has(k) || seen.has(k)) { dup++; continue; } seen.add(k); fresh.push(f); }
+  // only photos that are in the album, maybes, or still waiting for the quick pass count as duplicates;
+  // previously skipped photos may be added again
+  const have = new Set(S.photos.filter(p => p.status !== 'skip').map(p => p.key));
+  const skippedBefore = new Set(S.photos.filter(p => p.status === 'skip').map(p => p.key));
+  const seen = new Set(), fresh = [];
+  let dup = 0, again = 0;
+  for (const f of files) {
+    const k = f.name + '|' + f.size;
+    if (have.has(k) || seen.has(k)) { dup++; continue; }
+    seen.add(k); fresh.push(f);
+    if (skippedBefore.has(k)) again++;
+  }
   const albumCount = counts().keep;
 
   root.append(h('div', { class: 'top' }, back(), h('div', { class: 'muted', style: 'font-size:13px' }, S.project.name), h('div', { class: 'spacer' })));
   root.append(h('div', {}, h('h2', {}, `Add ${plural(files.length, 'photo')}`),
-    h('div', { class: 'sub' }, dup ? `${dup} ${dup === 1 ? 'is' : 'are'} already in this project and will be skipped.` : 'None of these are in the project yet.')));
+    h('div', { class: 'sub' }, [
+      dup ? `${dup} ${dup === 1 ? 'is' : 'are'} already in the album, a maybe, or waiting for review, and will be left out.` : '',
+      again ? `${again} ${again === 1 ? 'was' : 'were'} skipped before and will come back for review.` : '',
+    ].filter(Boolean).join(' ') || 'None of these are in the project yet.')));
   if (!fresh.length) {
     root.append(h('div', { class: 'sticky' }, h('button', { class: 'btn primary', onclick: () => history.back() }, 'Back to project')));
     return;
@@ -427,7 +465,7 @@ screens.add = async (root, { id }) => {
   const cmp = h('input', { type: 'checkbox', checked: albumCount > 0 });
   const grp = h('input', { type: 'checkbox', checked: true });
   root.append(h('label', { class: 'opt' }, cmp, h('div', {}, h('b', {}, 'Compare with photos already in the album'),
-    h('small', {}, albumCount ? `New photos that look like one of your ${albumCount} keepers show up next to it, so you can pick the best. Handy for a second phone's photos.` : 'Nothing in the album yet, so there is nothing to compare with this time.'))));
+    h('small', {}, albumCount ? `New photos that look like ${albumCount === 1 ? 'your keeper' : `one of your ${albumCount} keepers`} show up next to it, so you can pick the best. Handy for a second phone's photos.` : 'Nothing in the album yet, so there is nothing to compare with this time.'))));
   root.append(h('label', { class: 'opt' }, grp, h('div', {}, h('b', {}, 'Group similar shots'),
     h('small', {}, 'Bursts and near-duplicates are shown side by side after the quick pass.'))));
   root.append(h('div', { class: 'sticky' }, h('button', {
@@ -454,15 +492,15 @@ screens.swipe = async (root, { id }) => {
   const stamp = h('div', { class: 'stamp' });
   const card = h('div', { class: 'cardimg' }, img, tag, h('div', { class: 'tag r' }, 'Tap to zoom'), stamp);
   const stage = h('div', { class: 'stage' }, card);
-  const undoBtn = h('button', { class: 'round', 'aria-label': 'Undo', onclick: doUndo, disabled: true }, '↶');
+  const undoBtn = h('button', { class: 'round', 'aria-label': 'Undo', ...tap(doUndo), disabled: true }, '↶');
   root.append(
     h('div', { class: 'head' }, h('div', { class: 'top' }, back(), h('div', { class: 'title' }, title, sub), undoBtn), h('div', { class: 'bar' }, barIn)),
     stage,
     h('div', { class: 'center', style: 'padding:12px 20px 4px' }, 'Swipe → keep · ← skip · ↑ maybe'),
     h('div', { class: 'actions' },
-      h('button', { class: 'act', onclick: () => decide('skip') }, h('div', { class: 'c' }, '✕'), 'Skip'),
-      h('button', { class: 'act maybe', onclick: () => decide('maybe') }, h('div', { class: 'c' }, '?'), 'Maybe'),
-      h('button', { class: 'act keep', onclick: () => decide('keep') }, h('div', { class: 'c' }, '♥'), 'Keep')));
+      h('button', { class: 'act', ...tap(() => decide('skip')) }, h('div', { class: 'c' }, '✕'), 'Skip'),
+      h('button', { class: 'act maybe', ...tap(() => decide('maybe')) }, h('div', { class: 'c' }, '?'), 'Maybe'),
+      h('button', { class: 'act keep', ...tap(() => decide('keep')) }, h('div', { class: 'c' }, '♥'), 'Keep')));
 
   async function show() {
     if (i >= total) return finish();
@@ -759,7 +797,7 @@ function openViewer(items, index, opts = {}) {
   const stage = h('div', { class: 'vstage' }, img);
   const bottom = h('div', { class: 'vbottom' });
   const el = h('div', { class: 'viewer', role: 'dialog', 'aria-label': 'Photo viewer' },
-    h('div', { class: 'vtop' }, h('button', { class: 'round', 'aria-label': 'Close', onclick: () => closeViewer() }, '✕'), label, h('div', { class: 'spacer' })),
+    h('div', { class: 'vtop' }, h('button', { class: 'round', 'aria-label': 'Close', ...tap(() => closeViewer()) }, '✕'), label, h('div', { class: 'spacer' })),
     stage, bottom);
   document.body.append(el);
   let k = index, s = 1, tx = 0, ty = 0;
@@ -778,13 +816,13 @@ function openViewer(items, index, opts = {}) {
     if (items.length > 1) {
       if (items.length <= 12) {
         bottom.append(h('div', { class: 'dots' }, items.map((_, j) => h('i', { class: j === k ? 'on' : '' }))));
-        bottom.append(h('div', { class: 'thumbs' }, items.map((q, j) => h('button', { class: (j === k ? 'on ' : '') + (opts.framed && opts.framed(q) ? 'inalbum' : ''), 'aria-label': `Photo ${j + 1}`, onclick: () => { k = j; show(); } }, thumbImg(q.id)))));
+        bottom.append(h('div', { class: 'thumbs' }, items.map((q, j) => h('button', { class: (j === k ? 'on ' : '') + (opts.framed && opts.framed(q) ? 'inalbum' : ''), 'aria-label': `Photo ${j + 1}`, ...tap(() => { k = j; show(); }) }, thumbImg(q.id)))));
       }
       bottom.append(h('div', { class: 'center' }, `Swipe left / right to flip between the ${items.length}`));
     }
     const acts = opts.actions ? opts.actions(p) : [];
-    if (acts.length) bottom.append(h('div', { class: 'vact' }, acts.map(a => h('button', { class: 'btn ' + (a.cls || ''), onclick: a.fn }, a.label))));
-    else bottom.append(h('button', { class: 'btn ghost small', onclick: () => closeViewer() }, 'Close'));
+    if (acts.length) bottom.append(h('div', { class: 'vact' }, acts.map(a => h('button', { class: 'btn ' + (a.cls || ''), ...tap(a.fn) }, a.label))));
+    else bottom.append(h('button', { class: 'btn ghost small', ...tap(() => closeViewer()) }, 'Close'));
   }
   const step = d => { const n = k + d; if (n < 0 || n >= items.length) { reset(); return; } k = n; show(); };
   // gestures
