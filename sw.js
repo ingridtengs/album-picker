@@ -1,5 +1,5 @@
 // Offline support: keep the app's own files on the phone and serve them from there.
-const CACHE = 'albumpicker-v1';
+const CACHE = 'albumpicker-v2';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {

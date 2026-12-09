@@ -768,9 +768,9 @@ function openViewer(items, index, opts = {}) {
   async function show() {
     const p = items[k]; reset();
     label.textContent = opts.label ? opts.label(p, k) : `${k + 1} of ${items.length}`;
-    img.src = await thumbUrl(p.id);
+    drawBottom(); // buttons switch to this photo straight away, before the image has loaded
+    const t = await thumbUrl(p.id); if (items[k] === p) img.src = t;
     const u = await fullUrl(p.id); if (items[k] === p) img.src = u;
-    drawBottom();
   }
   function drawBottom() {
     const p = items[k];
