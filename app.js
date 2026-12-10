@@ -239,6 +239,48 @@ async function importFiles(files, opts, onProgress) {
   return { added, failed };
 }
 
+// ---------- album folder (.zip) ----------
+const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC_T[(c ^ u8[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+async function makeZip(files, onProgress) {
+  const parts = [], central = [], used = new Set(), enc = new TextEncoder();
+  let offset = 0;
+  for (let i = 0; i < files.length; i++) {
+    onProgress(i, files.length);
+    const f = files[i];
+    let name = f.name.replace(/[\\/:*?"<>|]/g, '_') || `photo-${i + 1}.jpg`;
+    if (used.has(name.toLowerCase())) { // two phones can both have IMG_0001.jpg
+      const dot = name.lastIndexOf('.'), base = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : '';
+      let n = 2; while (used.has(`${base}-${n}${ext}`.toLowerCase())) n++;
+      name = `${base}-${n}${ext}`;
+    }
+    used.add(name.toLowerCase());
+    const data = new Uint8Array(await f.arrayBuffer());
+    const crc = crc32(data), nb = enc.encode(name), len = data.length;
+    const d = new Date(f.lastModified || Date.now());
+    const dt = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xFFFF;
+    const dd = ((Math.max(0, d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xFFFF;
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
+    lh.setUint16(10, dt, true); lh.setUint16(12, dd, true); lh.setUint32(14, crc, true);
+    lh.setUint32(18, len, true); lh.setUint32(22, len, true); lh.setUint16(26, nb.length, true);
+    parts.push(lh.buffer, nb, f);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
+    ch.setUint16(12, dt, true); ch.setUint16(14, dd, true); ch.setUint32(16, crc, true);
+    ch.setUint32(20, len, true); ch.setUint32(24, len, true); ch.setUint16(28, nb.length, true); ch.setUint32(42, offset, true);
+    central.push(ch.buffer, nb);
+    offset += 30 + nb.length + len;
+    if (offset > 0xF0000000) throw new Error('The album is too big for one folder file (over 4 GB).');
+  }
+  onProgress(files.length, files.length);
+  const cdSize = central.reduce((n, b) => n + b.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end.buffer], { type: 'application/zip' });
+}
+
 // ---------- similar photos ----------
 function popcnt(n) { n = n - ((n >>> 1) & 0x55555555); n = (n & 0x33333333) + ((n >>> 2) & 0x33333333); return (((n + (n >>> 4)) & 0x0F0F0F0F) * 0x01010101) >>> 24; }
 const ham = (a, b) => popcnt((a.h1 ^ b.h1) >>> 0) + popcnt((a.h2 ^ b.h2) >>> 0);
@@ -714,15 +756,10 @@ screens.final = async (root, { id }) => {
       h('div', { class: 'grid4' }, items.map(([p, idx]) => h('button', { class: 'tile', 'aria-label': `View photo ${idx + 1}`, onclick: () => view(idx) }, thumbImg(p.id))))));
   }
   const actions = h('div', { class: 'sticky' });
-  if (unshared.length && unshared.length < keep.length) {
-    actions.append(
-      h('button', { class: 'btn primary', onclick: () => share(unshared) }, `Share ${unshared.length} new to Google Photos`),
-      h('button', { class: 'btn ghost small', onclick: () => share(keep) }, `Share all ${keep.length}`));
-  } else {
-    actions.append(h('button', { class: 'btn primary', onclick: () => share(keep) }, `Share ${keep.length} to Google Photos`));
-  }
-  actions.append(h('div', { class: 'center' }, 'Choose Google Photos in the share menu, then make the album there. Your originals in the gallery stay untouched.'),
-    h('button', { class: 'link', onclick: () => saveToPhone(unshared.length ? unshared : keep) }, 'Or save copies to the phone’s Downloads folder'));
+  actions.append(
+    h('button', { class: 'btn primary', onclick: () => saveFolder(keep) }, `Save album as a folder (${keep.length})`),
+    h('div', { class: 'center' }, 'Makes one zip file you unzip into a folder, then turn into a Google Photos album. Your originals stay untouched.'),
+    h('button', { class: 'btn ghost small', onclick: () => share(keep) }, `Or share all ${keep.length} to Google Photos`));
   root.append(actions);
 
   function view(idx) {
@@ -773,6 +810,27 @@ screens.final = async (root, { id }) => {
     await sheet('Share in parts', body, [{ label: 'Done', cls: 'primary', value: true }]);
     render(current);
   }
+  async function saveFolder(list) {
+    const fl = await collect(list);
+    const name = (S.project.name.replace(/[\\/:*?"<>|]/g, '').trim() || 'Album');
+    const b = busy('Preparing the album folder');
+    let blob;
+    try { blob = await makeZip(fl, (i, n) => b.set(i, n, `${i} of ${n} photos`)); }
+    catch (e) { b.close(); toast(e.message || 'Could not make the folder file.', 5000); return; }
+    b.close();
+    const u = URL.createObjectURL(blob);
+    const a = h('a', { href: u, download: name + '.zip' }); document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 120000);
+    const li = t => h('li', { style: 'margin-bottom:8px' }, t);
+    await sheet('Now make the album', h('div', { style: 'font-size:14px;line-height:1.45' },
+      h('p', { class: 'muted', style: 'margin:0 0 10px' }, `“${name}.zip” is being saved to your Downloads.`),
+      h('ol', { style: 'margin:0;padding-left:20px' },
+        li(`Open the Files app → Downloads → tap “${name}.zip” → Extract. This makes a folder called “${name}”.`),
+        li(`Open Google Photos → Collections (or Library) → On this device → “${name}”.`),
+        li('Select all the photos (tap the tick by the date, or long-press the first and drag) → Add to → Album → New album.'),
+        li('Later, delete the zip and the folder in the Files app, not in Google Photos.'))),
+      [{ label: 'Got it', cls: 'primary', value: true }]);
+  }
   async function saveToPhone(list) {
     const fl = await collect(list);
     const b = busy('Saving copies');
@@ -792,23 +850,43 @@ let V = null;
 function openViewer(items, index, opts = {}) {
   if (V) closeViewer(true);
   history.pushState({ ...(current || {}), viewer: true }, '');
-  const img = h('img', { alt: '' });
+  const GAP = 16; // space between photos while swiping
+  const mkSlide = () => { const img = h('img', { alt: '', decoding: 'async', draggable: 'false' }); const sl = h('div', { class: 'vslide' }, img); sl.img = img; return sl; };
+  let slides = [mkSlide(), mkSlide(), mkSlide()]; // previous, current, next
+  const track = h('div', { class: 'vtrack' }, slides);
   const label = h('div', { class: 'vlabel' });
-  const stage = h('div', { class: 'vstage' }, img);
+  const stage = h('div', { class: 'vstage' }, track);
   const bottom = h('div', { class: 'vbottom' });
   const el = h('div', { class: 'viewer', role: 'dialog', 'aria-label': 'Photo viewer' },
     h('div', { class: 'vtop' }, h('button', { class: 'round', 'aria-label': 'Close', ...tap(() => closeViewer()) }, '✕'), label, h('div', { class: 'spacer' })),
     stage, bottom);
   document.body.append(el);
-  let k = index, s = 1, tx = 0, ty = 0;
-  const apply = (anim) => { img.style.transition = anim ? 'transform .2s' : 'none'; img.style.transform = `translate(${tx}px,${ty}px) scale(${s})`; };
-  const reset = () => { s = 1; tx = 0; ty = 0; apply(true); };
-  async function show() {
-    const p = items[k]; reset();
-    label.textContent = opts.label ? opts.label(p, k) : `${k + 1} of ${items.length}`;
-    drawBottom(); // buttons switch to this photo straight away, before the image has loaded
-    const t = await thumbUrl(p.id); if (items[k] === p) img.src = t;
-    const u = await fullUrl(p.id); if (items[k] === p) img.src = u;
+  let k = index, s = 1, tx = 0, ty = 0, animating = false;
+  const last = items.length - 1;
+  const width = () => stage.clientWidth + GAP;
+  const place = () => { slides[0].className = 'vslide p'; slides[1].className = 'vslide c'; slides[2].className = 'vslide n'; };
+  const curImg = () => slides[1].img;
+  const applyZoom = anim => { const im = curImg(); im.style.transition = anim ? 'transform .2s' : 'none'; im.style.transform = `translate(${tx}px,${ty}px) scale(${s})`; };
+  const resetZoom = anim => { s = 1; tx = 0; ty = 0; slides.forEach(sl => { sl.img.style.transition = anim && sl === slides[1] ? 'transform .2s' : 'none'; sl.img.style.transform = ''; }); };
+  const setTrack = (x, anim) => { track.style.transition = anim ? 'transform .3s cubic-bezier(.2,.8,.2,1)' : 'none'; track.style.transform = `translateX(${x}px)`; };
+  // put photo j into a slide: small version at once, sharp version after
+  async function load(slide, j) {
+    const im = slide.img;
+    if (j < 0 || j > last) { slide.pid = null; im.removeAttribute('src'); im.dataset.q = ''; return; }
+    const pid = items[j].id;
+    if (slide.pid === pid && im.dataset.q === 'full') return;
+    slide.pid = pid;
+    if (im.dataset.pid !== pid) { const t = await thumbUrl(pid); if (slide.pid === pid && im.dataset.q !== 'full') { im.src = t; im.dataset.pid = pid; im.dataset.q = 'thumb'; } }
+    const u = await fullUrl(pid);
+    if (slide.pid === pid) { im.src = u; im.dataset.pid = pid; im.dataset.q = 'full'; }
+  }
+  function updateInfo() {
+    label.textContent = opts.label ? opts.label(items[k], k) : `${k + 1} of ${items.length}`;
+    drawBottom(); // buttons always belong to the photo on screen
+  }
+  function show() { // jump straight to photo k (opening, or tapping a thumbnail)
+    place(); setTrack(0, false); resetZoom(false); updateInfo();
+    load(slides[1], k).then(() => { load(slides[0], k - 1); load(slides[2], k + 1); });
   }
   function drawBottom() {
     const p = items[k];
@@ -816,7 +894,7 @@ function openViewer(items, index, opts = {}) {
     if (items.length > 1) {
       if (items.length <= 12) {
         bottom.append(h('div', { class: 'dots' }, items.map((_, j) => h('i', { class: j === k ? 'on' : '' }))));
-        bottom.append(h('div', { class: 'thumbs' }, items.map((q, j) => h('button', { class: (j === k ? 'on ' : '') + (opts.framed && opts.framed(q) ? 'inalbum' : ''), 'aria-label': `Photo ${j + 1}`, ...tap(() => { k = j; show(); }) }, thumbImg(q.id)))));
+        bottom.append(h('div', { class: 'thumbs' }, items.map((q, j) => h('button', { class: (j === k ? 'on ' : '') + (opts.framed && opts.framed(q) ? 'inalbum' : ''), 'aria-label': `Photo ${j + 1}`, ...tap(() => { finish(); if (j !== k) { k = j; show(); } }) }, thumbImg(q.id)))));
       }
       bottom.append(h('div', { class: 'center' }, `Swipe left / right to flip between the ${items.length}`));
     }
@@ -824,15 +902,37 @@ function openViewer(items, index, opts = {}) {
     if (acts.length) bottom.append(h('div', { class: 'vact' }, acts.map(a => h('button', { class: 'btn ' + (a.cls || ''), ...tap(a.fn) }, a.label))));
     else bottom.append(h('button', { class: 'btn ghost small', ...tap(() => closeViewer()) }, 'Close'));
   }
-  const step = d => { const n = k + d; if (n < 0 || n >= items.length) { reset(); return; } k = n; show(); };
-  // gestures
+  // slide one photo along (d = +1 next, -1 previous), carousel style
+  let finishTimer = null, finishFn = null;
+  function finish() { // complete a glide that is still running, at once
+    if (!animating) return;
+    clearTimeout(finishTimer); const f = finishFn; finishFn = null; f();
+  }
+  function go(d) {
+    finish();
+    const n = k + d;
+    if (n < 0 || n > last) { setTrack(0, true); return; } // nothing there: spring back
+    animating = true;
+    k = n; updateInfo();
+    setTrack(-d * width(), true);
+    finishFn = () => {
+      if (d > 0) slides.push(slides.shift()); else slides.unshift(slides.pop());
+      place(); setTrack(0, false); resetZoom(false);
+      load(slides[1], k);
+      load(d > 0 ? slides[2] : slides[0], k + d);
+      animating = false;
+    };
+    finishTimer = setTimeout(finish, 300);
+  }
+  // gestures: drag to swipe, pinch / double-tap to zoom, drag to pan when zoomed
   const pts = new Map();
-  let startDist = 0, startS = 1, startTx = 0, startTy = 0, sx = 0, sy = 0, lastTap = 0, moved = false;
+  let startDist = 0, startS = 1, startTx = 0, startTy = 0, sx = 0, sy = 0, st = 0, lastTap = 0, moved = false, dragX = 0;
   stage.addEventListener('pointerdown', e => {
+    finish(); // a new touch during a glide: settle it straight away
     stage.setPointerCapture(e.pointerId);
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pts.size === 2) { const [a, b] = [...pts.values()]; startDist = Math.hypot(a.x - b.x, a.y - b.y); startS = s; }
-    if (pts.size === 1) { sx = e.clientX; sy = e.clientY; startTx = tx; startTy = ty; moved = false; }
+    if (pts.size === 2) { const [a, b] = [...pts.values()]; startDist = Math.hypot(a.x - b.x, a.y - b.y); startS = s; setTrack(0, true); }
+    if (pts.size === 1) { sx = e.clientX; sy = e.clientY; st = Date.now(); startTx = tx; startTy = ty; moved = false; dragX = 0; }
   });
   stage.addEventListener('pointermove', e => {
     if (!pts.has(e.pointerId)) return;
@@ -841,12 +941,15 @@ function openViewer(items, index, opts = {}) {
       const [a, b] = [...pts.values()];
       s = Math.min(5, Math.max(1, startS * Math.hypot(a.x - b.x, a.y - b.y) / (startDist || 1)));
       if (s === 1) { tx = ty = 0; }
-      moved = true; apply(false);
+      moved = true; applyZoom(false);
     } else if (pts.size === 1) {
       const dx = e.clientX - sx, dy = e.clientY - sy;
       if (Math.abs(dx) > 8 || Math.abs(dy) > 8) moved = true;
-      if (s > 1) { tx = startTx + dx; ty = startTy + dy; } else { tx = dx; ty = 0; }
-      apply(false);
+      if (s > 1) { tx = startTx + dx; ty = startTy + dy; applyZoom(false); }
+      else {
+        dragX = ((k === 0 && dx > 0) || (k === last && dx < 0)) ? dx * 0.3 : dx; // resist at the ends
+        setTrack(dragX, false);
+      }
     }
   });
   const up = e => {
@@ -855,19 +958,24 @@ function openViewer(items, index, opts = {}) {
     pts.delete(e.pointerId);
     if (wasPinch) { if (pts.size === 1) { const r = [...pts.values()][0]; sx = r.x; sy = r.y; startTx = tx; startTy = ty; } return; }
     if (pts.size) return;
-    const dx = e.clientX - sx;
-    if (s === 1 && moved) { if (dx < -60) step(1); else if (dx > 60) step(-1); else reset(); return; }
+    if (s === 1 && moved) {
+      const dx = e.clientX - sx, quick = Date.now() - st < 250 && Math.abs(dx) > 30;
+      if (dx < 0 && (dx < -width() * 0.2 || quick)) go(1);
+      else if (dx > 0 && (dx > width() * 0.2 || quick)) go(-1);
+      else setTrack(0, true);
+      return;
+    }
     if (!moved) {
       const now = Date.now();
       if (now - lastTap < 300) {
-        if (s > 1) reset(); else { const r = stage.getBoundingClientRect(); s = 2.5; tx = -(e.clientX - r.left - r.width / 2) * 1.5; ty = -(e.clientY - r.top - r.height / 2) * 1.5; apply(true); }
+        if (s > 1) resetZoom(true); else { const r = stage.getBoundingClientRect(); s = 2.5; tx = -(e.clientX - r.left - r.width / 2) * 1.5; ty = -(e.clientY - r.top - r.height / 2) * 1.5; applyZoom(true); }
         lastTap = 0;
       } else lastTap = now;
     }
   };
   stage.addEventListener('pointerup', up);
   stage.addEventListener('pointercancel', up);
-  const onKey = e => { if (e.key === 'ArrowRight') step(1); else if (e.key === 'ArrowLeft') step(-1); else if (e.key === 'Escape') closeViewer(); };
+  const onKey = e => { if (e.key === 'ArrowRight') go(1); else if (e.key === 'ArrowLeft') go(-1); else if (e.key === 'Escape') closeViewer(); };
   document.addEventListener('keydown', onKey);
   V = { el, refresh: drawBottom, onKey };
   show();
