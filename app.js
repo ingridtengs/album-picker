@@ -888,19 +888,42 @@ function openViewer(items, index, opts = {}) {
     place(); setTrack(0, false); resetZoom(false); updateInfo();
     load(slides[1], k).then(() => { load(slides[0], k - 1); load(slides[2], k + 1); });
   }
+  // bottom area: dots and thumbnail strip are built once and follow the photo; buttons are redrawn per photo
+  const many = items.length > 1;
+  const dots = many && items.length <= 12 ? h('div', { class: 'dots' }, items.map(() => h('i'))) : null;
+  const strip = many ? h('div', { class: 'thumbs' }) : null;
+  const thumbBtns = [];
+  if (strip) {
+    const fill = b => thumbUrl(b.dataset.pid).then(u => { if (u) b.firstChild.src = u; });
+    const io = 'IntersectionObserver' in window
+      ? new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) { io.unobserve(en.target); fill(en.target); } }), { root: strip, rootMargin: '0px 400px' })
+      : null;
+    items.forEach((q, j) => {
+      const b = h('button', { class: opts.framed && opts.framed(q) ? 'inalbum' : '', 'aria-label': `Photo ${j + 1}`, 'data-pid': q.id,
+        ...tap(() => { finish(); if (j !== k) { k = j; show(); } }) }, h('img', { alt: '' }));
+      thumbBtns.push(b); strip.append(b);
+      if (io) io.observe(b); else fill(b);
+    });
+  }
+  const hint = many ? h('div', { class: 'center' }, `Swipe left / right to flip between the ${items.length}`) : null;
+  const actsEl = h('div');
+  bottom.append(...[dots, strip, hint, actsEl].filter(Boolean));
+  let stripMoved = false;
+  function updateStrip() {
+    if (dots) [...dots.children].forEach((d, j) => d.classList.toggle('on', j === k));
+    if (!strip) return;
+    thumbBtns.forEach((b, j) => b.classList.toggle('on', j === k));
+    const b = thumbBtns[k]; // keep the current photo's thumbnail in the middle of the strip
+    const left = Math.max(0, b.offsetLeft + b.offsetWidth / 2 - strip.clientWidth / 2);
+    strip.scrollTo({ left, behavior: stripMoved ? 'smooth' : 'auto' });
+    stripMoved = true;
+  }
   function drawBottom() {
-    const p = items[k];
-    bottom.replaceChildren();
-    if (items.length > 1) {
-      if (items.length <= 12) {
-        bottom.append(h('div', { class: 'dots' }, items.map((_, j) => h('i', { class: j === k ? 'on' : '' }))));
-        bottom.append(h('div', { class: 'thumbs' }, items.map((q, j) => h('button', { class: (j === k ? 'on ' : '') + (opts.framed && opts.framed(q) ? 'inalbum' : ''), 'aria-label': `Photo ${j + 1}`, ...tap(() => { finish(); if (j !== k) { k = j; show(); } }) }, thumbImg(q.id)))));
-      }
-      bottom.append(h('div', { class: 'center' }, `Swipe left / right to flip between the ${items.length}`));
-    }
-    const acts = opts.actions ? opts.actions(p) : [];
-    if (acts.length) bottom.append(h('div', { class: 'vact' }, acts.map(a => h('button', { class: 'btn ' + (a.cls || ''), ...tap(a.fn) }, a.label))));
-    else bottom.append(h('button', { class: 'btn ghost small', ...tap(() => closeViewer()) }, 'Close'));
+    updateStrip();
+    const acts = opts.actions ? opts.actions(items[k]) : [];
+    actsEl.replaceChildren(acts.length
+      ? h('div', { class: 'vact' }, acts.map(a => h('button', { class: 'btn ' + (a.cls || ''), ...tap(a.fn) }, a.label)))
+      : h('button', { class: 'btn ghost small', ...tap(() => closeViewer()) }, 'Close'));
   }
   // slide one photo along (d = +1 next, -1 previous), carousel style
   let finishTimer = null, finishFn = null;
