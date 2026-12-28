@@ -178,16 +178,34 @@ function tiffDate(v, t) {
   const d = new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime();
   return isNaN(d) ? null : d;
 }
+// open a photo at small size (uses far less memory on big 50+ megapixel photos), with two fallbacks
+async function decodeSmall(f) {
+  try { return { src: await createImageBitmap(f, { resizeWidth: 640, resizeQuality: 'medium', imageOrientation: 'from-image' }) }; }
+  catch (e1) {
+    try { return { src: await createImageBitmap(f) }; }
+    catch (e2) {
+      const u = URL.createObjectURL(f), im = new Image();
+      im.src = u;
+      try { await im.decode(); } catch (e3) { URL.revokeObjectURL(u); throw e1; }
+      return { src: im, url: u };
+    }
+  }
+}
+function isHeic(head) {
+  const b = new Uint8Array(head.slice(4, 12)); const brand = String.fromCharCode(...b);
+  return /^ftyp(heic|heix|hevc|hevx|heim|heis|mif1|msf1)/.test(brand);
+}
 async function processFile(f) {
   const head = await f.slice(0, 262144).arrayBuffer();
+  if (isHeic(head) || /\.(heic|heif)$/i.test(f.name) || /hei[cf]/i.test(f.type)) { const e = new Error('HEIC photo'); e.reason = 'heic'; throw e; }
   const taken = exifDate(head) || f.lastModified || Date.now();
-  const bmp = await createImageBitmap(f);
-  const W = bmp.width, H = bmp.height, sc = Math.min(1, 480 / Math.max(W, H));
+  const dec = await decodeSmall(f);
+  const W = dec.src.naturalWidth || dec.src.width, H = dec.src.naturalHeight || dec.src.height, sc = Math.min(1, 480 / Math.max(W, H));
   const c = document.createElement('canvas');
   c.width = Math.max(1, Math.round(W * sc)); c.height = Math.max(1, Math.round(H * sc));
   const x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
-  x.drawImage(bmp, 0, 0, c.width, c.height);
-  bmp.close && bmp.close();
+  x.drawImage(dec.src, 0, 0, c.width, c.height);
+  dec.src.close && dec.src.close(); if (dec.url) URL.revokeObjectURL(dec.url);
   const thumb = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.82));
   // fingerprint (difference hash): shrink to 9x8 grey, compare neighbours
   const m = document.createElement('canvas'); m.width = 36; m.height = 32;
@@ -208,7 +226,8 @@ async function importFiles(files, opts, onProgress) {
   const p = S.project;
   p.batches = (p.batches || 0) + 1; await put('projects', p);
   const batch = p.batches;
-  let failed = 0, added = 0;
+  let failed = 0, added = 0, firstError = '', firstIsHeic = false;
+  const reasons = { heic: 0, storage: 0, access: 0, decode: 0 };
   let lock = null; try { lock = await navigator.wakeLock?.request('screen'); } catch (e) { /* optional */ }
   for (let i = 0; i < files.length; i++) {
     onProgress(i, files.length);
@@ -232,11 +251,20 @@ async function importFiles(files, opts, onProgress) {
       await done(t);
       if (!old) S.photos.push(rec);
       added++;
-    } catch (e) { console.warn('could not read', f.name, e); failed++; }
+    } catch (e) {
+      console.warn('could not read', f.name, e);
+      failed++;
+      const why = e.reason || (e.name === 'QuotaExceededError' || /quota/i.test(e.message || '') ? 'storage'
+        : e.name === 'NotReadableError' || e.name === 'NotFoundError' || e.name === 'SecurityError' ? 'access' : 'decode');
+      reasons[why]++;
+      const detail = `${e.name || 'Error'}: ${e.message || e} (${f.type || 'no type'}, ${(f.size / 1e6).toFixed(1)} MB)`;
+      if (!firstError || (why !== 'heic' && firstIsHeic)) { firstError = detail; firstIsHeic = why === 'heic'; }
+    }
   }
   onProgress(files.length, files.length);
   try { lock && lock.release(); } catch (e) { /* ignore */ }
-  return { added, failed };
+  if (!added) { p.batches--; await put('projects', p); }
+  return { added, failed, reasons, firstError };
 }
 
 // ---------- album folder (.zip) ----------
@@ -292,6 +320,18 @@ const pendingCands = () => S.photos.filter(p => (p.status === 'keep' || p.status
 function computeGroups() {
   const nw = pendingCands();
   const album = S.photos.filter(p => p.status === 'keep' && p.simDone);
+  return clusterSimilar(nw, album);
+}
+// groups of similar shots among the photos still waiting for the quick pass (plus album photos they match),
+// so the quick pass can show each group when it reaches it. Returns photo id -> its group.
+function quickGroups(queue) {
+  const nw = queue.filter(p => !p.simDone), ids = new Set(nw.map(p => p.id));
+  const album = S.photos.filter(p => p.status === 'keep' && p.simDone && !ids.has(p.id));
+  const map = new Map();
+  for (const g of clusterSimilar(nw, album)) for (const p of g) if (ids.has(p.id)) map.set(p.id, g);
+  return map;
+}
+function clusterSimilar(nw, album) {
   const all = nw.concat(album), par = all.map((_, i) => i);
   const find = i => { while (par[i] !== i) { par[i] = par[par[i]]; i = par[i]; } return i; };
   const join = (a, b) => { a = find(a); b = find(b); if (a !== b) par[a] = b; };
@@ -364,9 +404,80 @@ function pickPhotos(projectId) { pickFor = projectId; picker.value = ''; picker.
 picker.addEventListener('change', () => {
   const files = [...picker.files].filter(f => !f.type || f.type.startsWith('image/'));
   if (!files.length || !pickFor) return;
-  S.pendingFiles = files;
+  S.pendingFiles = files; S.pendingNote = '';
   go('add', { id: pickFor });
 });
+
+// a whole album downloaded from Google Photos ("Download all") arrives as one zip: read the photos straight out of it
+const zipPicker = h('input', { type: 'file', accept: '.zip,application/zip,application/x-zip-compressed', hidden: true });
+document.body.append(zipPicker);
+function pickZip(projectId) { pickFor = projectId; zipPicker.value = ''; zipPicker.click(); }
+zipPicker.addEventListener('change', async () => {
+  const zip = zipPicker.files[0];
+  if (!zip || !pickFor) return;
+  const b = busy('Opening the zip file');
+  try {
+    const r = await readZipPhotos(zip, (i, n) => b.set(i, n, `${i} of ${n} files`));
+    b.close();
+    if (!r.files.length) { toast(r.videos ? 'That zip only has videos in it.' : 'No photos found in that zip file.', 4000); return; }
+    S.pendingFiles = r.files;
+    S.pendingNote = [r.videos ? `${plural(r.videos, 'video')} in the zip ${r.videos === 1 ? 'was' : 'were'} left out.` : '',
+      r.other ? `${plural(r.other, 'other file')} left out.` : ''].filter(Boolean).join(' ');
+    go('add', { id: pickFor });
+  } catch (e) { b.close(); console.warn(e); toast(e.message || 'Couldn’t open that zip file.', 5000); }
+});
+const IMG_TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', heic: 'image/heic', heif: 'image/heif', avif: 'image/avif', bmp: 'image/bmp' };
+const VIDEO_EXT = ['mp4', 'mov', 'm4v', '3gp', 'webm', 'mkv', 'avi', 'mts'];
+async function readZipPhotos(zip, onProgress) {
+  const tailLen = Math.min(zip.size, 65557 + 20);
+  const tail = new DataView(await zip.slice(zip.size - tailLen).arrayBuffer());
+  let e = -1;
+  for (let i = tail.byteLength - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { e = i; break; }
+  if (e < 0) throw new Error('That doesn’t look like a zip file.');
+  let count = tail.getUint16(e + 10, true), cdSize = tail.getUint32(e + 12, true), cdOff = tail.getUint32(e + 16, true);
+  if (count === 0xFFFF || cdSize === 0xFFFFFFFF || cdOff === 0xFFFFFFFF) { // very large zip (zip64)
+    const loc = e - 20;
+    if (loc < 0 || tail.getUint32(loc, true) !== 0x07064b50) throw new Error('This zip format isn’t supported.');
+    const at = Number(tail.getBigUint64(loc + 8, true));
+    const z = new DataView(await zip.slice(at, at + 56).arrayBuffer());
+    count = Number(z.getBigUint64(32, true)); cdSize = Number(z.getBigUint64(40, true)); cdOff = Number(z.getBigUint64(48, true));
+  }
+  const cd = new DataView(await zip.slice(cdOff, cdOff + cdSize).arrayBuffer());
+  const dec = new TextDecoder(), entries = [];
+  for (let n = 0, p = 0; n < count && p + 46 <= cd.byteLength; n++) {
+    if (cd.getUint32(p, true) !== 0x02014b50) break;
+    const method = cd.getUint16(p + 10, true), time = cd.getUint16(p + 12, true), date = cd.getUint16(p + 14, true);
+    let comp = cd.getUint32(p + 20, true), size = cd.getUint32(p + 24, true), off = cd.getUint32(p + 42, true);
+    const nl = cd.getUint16(p + 28, true), xl = cd.getUint16(p + 30, true), cl = cd.getUint16(p + 32, true);
+    const name = dec.decode(new Uint8Array(cd.buffer, p + 46, nl));
+    for (let q = p + 46 + nl, end = q + xl; q + 4 <= end;) { // zip64 sizes and offsets
+      const id = cd.getUint16(q, true), len = cd.getUint16(q + 2, true);
+      if (id === 1) { let r = q + 4; if (size === 0xFFFFFFFF) { size = Number(cd.getBigUint64(r, true)); r += 8; } if (comp === 0xFFFFFFFF) { comp = Number(cd.getBigUint64(r, true)); r += 8; } if (off === 0xFFFFFFFF) off = Number(cd.getBigUint64(r, true)); }
+      q += 4 + len;
+    }
+    p += 46 + nl + xl + cl;
+    entries.push({ name, method, comp, size, off, time, date });
+  }
+  const files = []; let videos = 0, other = 0;
+  for (let k = 0; k < entries.length; k++) {
+    onProgress(k, entries.length);
+    const en = entries[k], base = en.name.split('/').pop();
+    if (!base || en.name.endsWith('/') || base.startsWith('._') || en.name.includes('__MACOSX')) continue;
+    const ext = (base.includes('.') ? base.split('.').pop() : '').toLowerCase();
+    if (VIDEO_EXT.includes(ext)) { videos++; continue; }
+    if (!IMG_TYPES[ext]) { if (!/\.(json|html|txt)$/i.test(base)) other++; continue; }
+    const lh = new DataView(await zip.slice(en.off, en.off + 30).arrayBuffer());
+    if (lh.getUint32(0, true) !== 0x04034b50) { other++; continue; }
+    const start = en.off + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
+    let blob = zip.slice(start, start + en.comp);   // stored: no copying, the photo's own bytes
+    if (en.method === 8) blob = await new Response(blob.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+    else if (en.method !== 0) { other++; continue; }
+    const d = new Date(1980 + (en.date >> 9), ((en.date >> 5) & 15) - 1, en.date & 31, en.time >> 11, (en.time >> 5) & 63, (en.time & 31) * 2);
+    files.push(new File([blob], base, { type: IMG_TYPES[ext], lastModified: isNaN(d) ? Date.now() : d.getTime() }));
+  }
+  onProgress(entries.length, entries.length);
+  return { files, videos, other };
+}
 
 // ---------- screens ----------
 const screens = {};
@@ -438,7 +549,8 @@ screens.project = async (root, { id }) => {
       h('div', {}, h('b', { style: 'color:var(--maybe)' }, c.maybe), 'maybe'),
       h('div', {}, h('b', {}, c.new), 'new')),
     h('button', { class: 'btn primary', onclick: primary.fn }, primary.label),
-    primary.label !== 'Add photos' ? h('button', { class: 'btn ghost small', onclick: () => pickPhotos(id) }, 'Add photos') : null));
+    primary.label !== 'Add photos' ? h('button', { class: 'btn ghost small', onclick: () => pickPhotos(id) }, 'Add photos') : null,
+    h('button', { class: 'link', style: 'margin-top:-6px', onclick: () => pickZip(id) }, 'Add a downloaded album (.zip)')));
 
   const step = (n, title, info, isDone, fn) => h('button', { class: 'step', onclick: fn, disabled: !fn },
     h('div', { class: 'dot' + (isDone ? ' done' : '') }, isDone ? '✓' : n), h('div', { style: 'flex:1' }, title), h('div', { class: 'n' }, info));
@@ -495,6 +607,7 @@ screens.add = async (root, { id }) => {
     h('div', { class: 'sub' }, [
       dup ? `${dup} ${dup === 1 ? 'is' : 'are'} already in the album, a maybe, or waiting for review, and will be left out.` : '',
       again ? `${again} ${again === 1 ? 'was' : 'were'} skipped before and will come back for review.` : '',
+      S.pendingNote || '',
     ].filter(Boolean).join(' ') || 'None of these are in the project yet.')));
   if (!fresh.length) {
     root.append(h('div', { class: 'sticky' }, h('button', { class: 'btn primary', onclick: () => history.back() }, 'Back to project')));
@@ -515,11 +628,24 @@ screens.add = async (root, { id }) => {
       const b = busy('Preparing photos');
       const r = await importFiles(fresh, { compare: cmp.checked, group: grp.checked }, (i, n) => b.set(i, n, `${i} of ${n} · keep the app open`));
       b.close(); urls.forEach(u => URL.revokeObjectURL(u)); S.pendingFiles = null;
-      if (r.failed) toast(`${plural(r.failed, 'photo')} couldn't be read and ${r.failed === 1 ? 'was' : 'were'} left out.`, 4000);
+      if (r.failed) await explainFailures(r);
       go(r.added ? 'swipe' : 'project', { id }, true);
     }
   }, `Start reviewing ${plural(fresh.length, 'new photo')}`)));
 };
+
+async function explainFailures(r) {
+  const R = r.reasons, li = t => h('li', { style: 'margin-bottom:8px' }, t), items = [];
+  if (R.heic) items.push(li(`${plural(R.heic, 'photo is', 'photos are')} in HEIC format, which Chrome on Android can't open. On Samsung phones you can switch new photos to JPEG: Camera → Settings → Advanced picture options → High efficiency pictures: off.`));
+  if (R.storage) items.push(li(`The app ran out of storage for ${R.storage === 1 ? 'one photo' : R.storage + ' photos'}. Free up space on the phone, or delete a finished project in the app, then add them again.`));
+  if (R.access) items.push(li(`The phone wouldn't let the app read ${R.access === 1 ? 'one photo' : R.access + ' photos'}. If they only live in Google Photos' cloud, save them to the phone first, then add them again.`));
+  if (R.decode) items.push(li(`${R.decode === 1 ? 'One photo' : R.decode + ' photos'} couldn't be opened.`));
+  await sheet(r.added ? `${plural(r.failed, 'photo')} left out` : 'No photos could be added', h('div', { style: 'font-size:14px;line-height:1.45' },
+    r.added ? h('p', { class: 'muted', style: 'margin:0 0 10px' }, `${plural(r.added, 'photo')} added fine.`) : null,
+    h('ul', { style: 'margin:0;padding-left:20px' }, items),
+    h('p', { class: 'muted', style: 'margin:10px 0 0;font-size:12px;word-break:break-word' }, `Details to send to Claude if this keeps happening: ${r.firstError}`)),
+    [{ label: 'OK', cls: 'primary', value: true }]);
+}
 
 screens.swipe = async (root, { id }) => {
   if (!(await openProject(id))) { go('home', {}, true); return; }
@@ -527,13 +653,19 @@ screens.swipe = async (root, { id }) => {
   if (!queue.length) { go('project', { id }, true); return; }
   root.className = 'swipe';
   const total = queue.length, undo = [], d0 = firstDay();
-  let i = 0, busyAnim = false;
+  const inQueue = new Set(queue.map(p => p.id));
+  const groupOf = quickGroups(queue), handled = new Set();
+  let i = 0, busyAnim = false, inGroup = false;
   const title = h('b'), sub = h('span', { class: 'muted', style: 'font-size:13px' });
   const barIn = h('div', { style: 'width:0' });
-  const img = h('img', { alt: '' }), tag = h('div', { class: 'tag' });
-  const stamp = h('div', { class: 'stamp' });
-  const card = h('div', { class: 'cardimg' }, img, tag, h('div', { class: 'tag r' }, 'Tap to zoom'), stamp);
-  const stage = h('div', { class: 'stage' }, card);
+  // two stacked cards: the photo you're deciding on, and the next one already waiting underneath
+  const mkCard = () => {
+    const img = h('img', { alt: '', decoding: 'async' }), tag = h('div', { class: 'tag' }), stamp = h('div', { class: 'stamp' });
+    return { el: h('div', { class: 'cardimg' }, img, tag, h('div', { class: 'tag r' }, 'Tap to zoom'), stamp), img, tag, stamp, pid: null, q: '' };
+  };
+  let card = mkCard(), under = mkCard();
+  const stage = h('div', { class: 'stage' }, under.el, card.el);
+  const UNDER = 'scale(.94)';
   const undoBtn = h('button', { class: 'round', 'aria-label': 'Undo', ...tap(doUndo), disabled: true }, '↶');
   root.append(
     h('div', { class: 'head' }, h('div', { class: 'top' }, back(), h('div', { class: 'title' }, title, sub), undoBtn), h('div', { class: 'bar' }, barIn)),
@@ -543,24 +675,67 @@ screens.swipe = async (root, { id }) => {
       h('button', { class: 'act', ...tap(() => decide('skip')) }, h('div', { class: 'c' }, '✕'), 'Skip'),
       h('button', { class: 'act maybe', ...tap(() => decide('maybe')) }, h('div', { class: 'c' }, '?'), 'Maybe'),
       h('button', { class: 'act keep', ...tap(() => decide('keep')) }, h('div', { class: 'c' }, '♥'), 'Keep')));
+  const swipeEls = [...root.children];
 
-  async function show() {
+  // put photo p on card c: small version at once, sharp one after. A card never shows another photo meanwhile.
+  async function fill(c, p) {
+    if (!p) { c.pid = null; c.img.removeAttribute('src'); c.el.style.visibility = 'hidden'; return; }
+    c.el.style.visibility = '';
+    c.tag.textContent = `Batch ${p.batch} · ${timeOf(p.takenAt)}`;
+    if (c.pid === p.id) return;
+    c.pid = p.id; c.q = ''; c.img.removeAttribute('src');
+    const t = await thumbUrl(p.id); if (c.pid === p.id && c.q !== 'full') { c.img.src = t; c.q = 'thumb'; }
+    const u = await fullUrl(p.id); if (c.pid === p.id) { c.img.src = u; c.q = 'full'; }
+  }
+  const nextOpen = from => { let j = from; while (j < total && queue[j].status !== 'new') j++; return j; };
+  function show() {
+    i = nextOpen(i);                       // photos already decided in a group are passed over
     if (i >= total) return finish();
     const p = queue[i], d = dayOf(p.takenAt, d0);
+    const g = groupOf.get(p.id);
+    if (g && !handled.has(g)) {            // a group of similar shots starts here: show them side by side
+      const members = g.filter(q => inQueue.has(q.id) ? q.status === 'new' : q.status === 'keep');
+      if (members.length > 1 && members.some(q => inQueue.has(q.id))) return showGroup(g, members);
+      handled.add(g);
+    }
     title.textContent = `Day ${d.n} · ${d.date}`;
     sub.textContent = `${i + 1} of ${total} new`;
     barIn.style.width = (i / total * 100) + '%';
-    tag.textContent = `Batch ${p.batch} · ${timeOf(p.takenAt)}`;
     undoBtn.disabled = !undo.length;
-    img.src = await thumbUrl(p.id);       // instant
-    const u = await fullUrl(p.id);        // then sharp
-    if (queue[i] === p) img.src = u;
-    if (queue[i + 1]) fullUrl(queue[i + 1].id).then(nu => { const pre = new Image(); pre.src = nu; });
+    card.el.style.zIndex = 2; under.el.style.zIndex = 1;
+    card.el.classList.remove('under'); under.el.classList.add('under');
+    card.el.style.transition = under.el.style.transition = 'none';
+    card.el.style.transform = ''; card.el.style.opacity = '1';
+    under.el.style.transform = UNDER; under.el.style.opacity = '1';
+    setStamp(card, null); setStamp(under, null);
+    fill(card, p); fill(under, queue[nextOpen(i + 1)]);
+  }
+  function showGroup(g, members) {
+    inGroup = true;
+    root.className = 'screen';
+    groupView(root, members, {
+      counter: `${i + 1} of ${total} new · similar shots`, skipLabel: 'One by one',
+      onUndo: undo.length ? () => { inGroup = false; root.className = 'swipe'; root.replaceChildren(...swipeEls); doUndo(); setTimeout(() => root.focus(), 50); } : null,
+      onKeep: async sel => {
+        undo.push({ group: g, items: members.map(q => ({ p: q, prev: q.status, prevSim: q.simDone })) });
+        for (const q of members) { q.status = sel.has(q.id) ? 'keep' : 'skip'; q.simDone = true; }
+        await savePhotos(members); handled.add(g); backToSwipe();
+      },
+      onSkip: async () => {                // swipe these one by one, and don't group them again later
+        handled.add(g);
+        const fresh = members.filter(q => inQueue.has(q.id)); fresh.forEach(q => { q.simDone = true }); await savePhotos(fresh);
+        backToSwipe();
+      },
+    });
+  }
+  function backToSwipe() {
+    inGroup = false; root.className = 'swipe'; root.replaceChildren(...swipeEls);
+    show(); setTimeout(() => root.focus(), 50);
   }
   const STAMP = { keep: ['KEEP', 'var(--accent)'], skip: ['SKIP', '#fff'], maybe: ['MAYBE', 'var(--maybe)'] };
-  function setStamp(kind, o) {
-    if (!kind) { stamp.style.opacity = 0; return; }
-    stamp.textContent = STAMP[kind][0]; stamp.style.color = stamp.style.borderColor = STAMP[kind][1]; stamp.style.opacity = o;
+  function setStamp(c, kind, o) {
+    if (!kind) { c.stamp.style.opacity = 0; return; }
+    c.stamp.textContent = STAMP[kind][0]; c.stamp.style.color = c.stamp.style.borderColor = STAMP[kind][1]; c.stamp.style.opacity = o;
   }
   async function decide(status, fromGesture) {
     if (busyAnim || i >= total) return;
@@ -570,20 +745,31 @@ screens.swipe = async (root, { id }) => {
     p.status = status;
     savePhotos([p]);
     const dx = status === 'keep' ? 1 : status === 'skip' ? -1 : 0;
-    if (!fromGesture) setStamp(status, 1);
-    card.style.transition = 'transform .22s ease-in, opacity .22s';
-    card.style.transform = dx ? `translate(${dx * 120}%, 0) rotate(${dx * 12}deg)` : 'translate(0,-120%)';
-    card.style.opacity = '0';
+    if (!fromGesture) setStamp(card, status, 1);
+    card.el.style.transition = 'transform .22s ease-in, opacity .22s';
+    card.el.style.transform = dx ? `translate(${dx * 120}%, 0) rotate(${dx * 12}deg)` : 'translate(0,-120%)';
+    card.el.style.opacity = '0';
+    under.el.classList.remove('under');                  // the next photo comes forward
+    under.el.style.transition = 'transform .22s ease-out';
+    under.el.style.transform = '';
     await sleep(220);
+    [card, under] = [under, card];
     i++;
-    card.style.transition = 'none'; card.style.transform = ''; card.style.opacity = '1'; setStamp(null);
-    await show();
+    show();
     busyAnim = false;
   }
   async function doUndo() {
     if (!undo.length || busyAnim) return;
-    const u = undo.pop(); u.p.status = u.prev; await savePhotos([u.p]);
-    i = queue.indexOf(u.p); await show();
+    const u = undo.pop();
+    if (u.group) {                         // undo a whole group: it comes back as a group
+      u.items.forEach(x => { x.p.status = x.prev; x.p.simDone = x.prevSim; });
+      await savePhotos(u.items.map(x => x.p));
+      handled.delete(u.group);
+      i = Math.min(...u.items.filter(x => inQueue.has(x.p.id)).map(x => queue.indexOf(x.p)));
+      show(); return;
+    }
+    u.p.status = u.prev; await savePhotos([u.p]);
+    i = queue.indexOf(u.p); show();
   }
   function finish() {
     const done = queue.slice(0, total), c = counts(done);
@@ -596,34 +782,35 @@ screens.swipe = async (root, { id }) => {
   }
   // gestures
   let sx = 0, sy = 0, dx = 0, dy = 0, down = false, moved = false, pid = null;
-  stage.addEventListener('pointerdown', e => { if (busyAnim) return; down = true; moved = false; pid = e.pointerId; sx = e.clientX; sy = e.clientY; dx = dy = 0; card.style.transition = 'none'; stage.setPointerCapture(pid); });
+  stage.addEventListener('pointerdown', e => { if (busyAnim) return; down = true; moved = false; pid = e.pointerId; sx = e.clientX; sy = e.clientY; dx = dy = 0; card.el.style.transition = under.el.style.transition = 'none'; stage.setPointerCapture(pid); });
   stage.addEventListener('pointermove', e => {
     if (!down || e.pointerId !== pid) return;
     dx = e.clientX - sx; dy = e.clientY - sy;
     if (Math.abs(dx) > 8 || Math.abs(dy) > 8) moved = true;
-    card.style.transform = `translate(${dx}px, ${Math.min(dy, 40)}px) rotate(${dx / 25}deg)`;
+    card.el.style.transform = `translate(${dx}px, ${Math.min(dy, 40)}px) rotate(${dx / 25}deg)`;
+    under.el.style.transform = `scale(${.94 + .06 * Math.min(1, Math.max(Math.abs(dx), -dy) / 150)})`;
     const up = -dy > Math.abs(dx);
     const kind = up ? 'maybe' : dx > 0 ? 'keep' : 'skip';
-    setStamp(moved ? kind : null, Math.min(1, Math.max(Math.abs(dx), -dy) / 100));
+    setStamp(card, moved ? kind : null, Math.min(1, Math.max(Math.abs(dx), -dy) / 100));
   });
   const end = e => {
     if (!down || e.pointerId !== pid) return; down = false;
-    if (!moved) { card.style.transform = ''; setStamp(null); openViewer([queue[i]], 0, { label: p => `${timeOf(p.takenAt)} · pinch to zoom` }); return; }
+    if (!moved) { card.el.style.transform = ''; under.el.style.transform = UNDER; setStamp(card, null); openViewer([queue[i]], 0, { label: p => `${timeOf(p.takenAt)} · pinch to zoom` }); return; }
     if (-dy > 90 && -dy > Math.abs(dx)) decide('maybe', true);
     else if (dx > 90) decide('keep', true);
     else if (dx < -90) decide('skip', true);
-    else { card.style.transition = 'transform .18s'; card.style.transform = ''; setStamp(null); }
+    else { card.el.style.transition = under.el.style.transition = 'transform .18s'; card.el.style.transform = ''; under.el.style.transform = UNDER; setStamp(card, null); }
   };
   stage.addEventListener('pointerup', end);
-  stage.addEventListener('pointercancel', e => { if (down) { down = false; card.style.transform = ''; setStamp(null); } });
+  stage.addEventListener('pointercancel', e => { if (down) { down = false; card.el.style.transform = ''; under.el.style.transform = UNDER; setStamp(card, null); } });
   root.tabIndex = -1;
   root.addEventListener('keydown', e => {
-    if (V) return;
+    if (V || inGroup) return;
     if (e.key === 'ArrowRight') decide('keep'); else if (e.key === 'ArrowLeft') decide('skip');
     else if (e.key === 'ArrowUp') decide('maybe'); else if (e.key.toLowerCase() === 'z') doUndo();
   });
   setTimeout(() => root.focus(), 50);
-  await show();
+  show();
 };
 
 const albumIcon = () => {
@@ -633,6 +820,48 @@ const albumIcon = () => {
   return s;
 };
 
+// the side-by-side page for one group of similar shots (used inside the quick pass and in the similar-shots round)
+function groupView(root, g, { counter, skipLabel, onKeep, onSkip, onUndo }) {
+  const inAlbum = g.filter(p => p.simDone && p.status === 'keep');
+  const sel = new Set(inAlbum.map(p => p.id));
+  const tiles = new Map();
+  const count = h('div', { class: 'center' });
+  const keepBtn = h('button', { class: 'btn primary', ...tap(() => { if (sel.size) onKeep(sel); }) });
+  const refresh = () => {
+    for (const [pid, t] of tiles) t.classList.toggle('sel', sel.has(pid));
+    count.textContent = `${sel.size} selected · you can pick more than one`;
+    keepBtn.disabled = !sel.size;
+    keepBtn.textContent = sel.size ? (sel.size === g.length ? 'Keep all' : 'Keep selected, drop the rest') : 'Select at least one';
+  };
+  const toggle = p => { sel.has(p.id) ? sel.delete(p.id) : sel.add(p.id); refresh(); };
+  const t0 = g[0].takenAt, d = dayOf(t0, firstDay());
+  root.replaceChildren(...[
+    h('div', { class: 'top' }, back(), h('div', { class: 'muted', style: 'font-size:13px' }, counter),
+      h('button', { class: 'pill', ...tap(onSkip) }, skipLabel)),
+    h('div', {}, h('h2', {}, `${g.length} similar shots`),
+      h('div', { class: 'sub' }, `Day ${d.n} · ${timeOf(t0)}. ` + (inAlbum.length ? `${inAlbum.length} already in your album (white frame), ${g.length - inAlbum.length} new. ` : '') + 'Tap a photo to see it full screen.')),
+    onUndo ? h('button', { class: 'link', style: 'align-self:flex-start;margin:-10px 0 -6px;padding:0', ...tap(onUndo) }, '↶ Undo last swipe') : null,
+    h('div', { class: 'grid2' }, g.map((p, idx) => {
+      const t = h('div', { class: 'tile' + (inAlbum.includes(p) ? ' inalbum' : '') },
+        h('button', { style: 'all:unset;display:block;width:100%;height:100%;cursor:pointer', 'aria-label': `View photo ${idx + 1} full screen`, ...tap(() => view(idx)) }, thumbImg(p.id)),
+        h('button', { class: 'check', 'aria-label': `Select photo ${idx + 1}`, ...tap(() => toggle(p)) }, h('span', {}, '✓')),
+        inAlbum.includes(p) ? h('div', { class: 'badge' }, albumIcon(), 'In album') : h('div', { class: 'badge' }, timeOf(p.takenAt)));
+      tiles.set(p.id, t); return t;
+    })),
+    h('div', { class: 'sticky' }, count, keepBtn)].filter(Boolean));
+  refresh();
+  window.scrollTo(0, 0);
+  function view(idx) {
+    openViewer(g, idx, {
+      label: (p, k) => `${k + 1} of ${g.length} · ${timeOf(p.takenAt)}` + (inAlbum.includes(p) ? ' · in album' : ''),
+      framed: p => inAlbum.includes(p),
+      actions: p => [
+        { label: 'Back to group', fn: () => closeViewer() },
+        { label: sel.has(p.id) ? '✓ Picked · undo' : '✓ Pick this one', cls: sel.has(p.id) ? '' : 'primary', fn: () => { toggle(p); V && V.refresh(); } }],
+    });
+  }
+}
+
 screens.similar = async (root, { id }) => {
   if (!(await openProject(id))) { go('home', {}, true); return; }
   const groups = computeGroups();
@@ -640,51 +869,15 @@ screens.similar = async (root, { id }) => {
   if (!groups.length) { await settleIfNoGroups(); go('project', { id }, true); return; }
   const draw = () => {
     const g = groups[gi];
-    const inAlbum = g.filter(p => p.simDone && p.status === 'keep');
-    const sel = new Set(inAlbum.map(p => p.id));
-    const tiles = new Map();
-    const count = h('div', { class: 'center' });
-    const keepBtn = h('button', { class: 'btn primary', onclick: resolve });
-    const refresh = () => {
-      for (const [pid, t] of tiles) t.classList.toggle('sel', sel.has(pid));
-      count.textContent = `${sel.size} selected · you can pick more than one`;
-      keepBtn.disabled = !sel.size;
-      keepBtn.textContent = sel.size ? (sel.size === g.length ? 'Keep all' : 'Keep selected, drop the rest') : 'Select at least one';
-    };
-    const toggle = p => { sel.has(p.id) ? sel.delete(p.id) : sel.add(p.id); refresh(); };
-    const t0 = g[0].takenAt, d0 = firstDay(), d = dayOf(t0, d0);
-    root.replaceChildren(
-      h('div', { class: 'top' }, back(), h('div', { class: 'muted', style: 'font-size:13px' }, `Group ${gi + 1} of ${groups.length}`),
-        h('button', { class: 'pill', onclick: skipGroup }, 'Skip group')),
-      h('div', {}, h('h2', {}, `${g.length} similar shots`),
-        h('div', { class: 'sub' }, `Day ${d.n} · ${timeOf(t0)}. ` + (inAlbum.length ? `${inAlbum.length} already in your album (white frame), ${g.length - inAlbum.length} new. ` : '') + 'Tap a photo to see it full screen.')),
-      h('div', { class: 'grid2' }, g.map((p, idx) => {
-        const t = h('div', { class: 'tile' + (inAlbum.includes(p) ? ' inalbum' : '') },
-          h('button', { style: 'all:unset;display:block;width:100%;height:100%;cursor:pointer', 'aria-label': `View photo ${idx + 1} full screen`, onclick: () => view(idx) }, thumbImg(p.id)),
-          h('button', { class: 'check', 'aria-label': `Select photo ${idx + 1}`, onclick: () => toggle(p) }, h('span', {}, '✓')),
-          inAlbum.includes(p) ? h('div', { class: 'badge' }, albumIcon(), 'In album') : h('div', { class: 'badge' }, timeOf(p.takenAt)));
-        tiles.set(p.id, t); return t;
-      })),
-      h('div', { class: 'sticky' }, count, keepBtn));
-    refresh();
-    function view(idx) {
-      openViewer(g, idx, {
-        label: (p, k) => `${k + 1} of ${g.length} · ${timeOf(p.takenAt)}` + (inAlbum.includes(p) ? ' · in album' : ''),
-        framed: p => inAlbum.includes(p),
-        actions: p => [
-          { label: 'Back to group', fn: () => closeViewer() },
-          { label: sel.has(p.id) ? '✓ Picked · undo' : '✓ Pick this one', cls: sel.has(p.id) ? '' : 'primary', fn: () => { toggle(p); V && V.refresh(); } }],
-      });
-    }
-    async function resolve() {
-      for (const p of g) { p.status = sel.has(p.id) ? 'keep' : 'skip'; p.simDone = true; }
-      await savePhotos(g); next();
-    }
-    async function skipGroup() { g.forEach(p => { p.simDone = true }); await savePhotos(g); next(); }
+    groupView(root, g, {
+      counter: `Group ${gi + 1} of ${groups.length}`, skipLabel: 'Skip group',
+      onKeep: async sel => { for (const p of g) { p.status = sel.has(p.id) ? 'keep' : 'skip'; p.simDone = true; } await savePhotos(g); next(); },
+      onSkip: async () => { g.forEach(p => { p.simDone = true }); await savePhotos(g); next(); },
+    });
   };
   async function next() {
     gi++;
-    if (gi < groups.length) { draw(); window.scrollTo(0, 0); return; }
+    if (gi < groups.length) { draw(); return; }
     if (!counts().new) { const pc = pendingCands(); pc.forEach(p => { p.simDone = true }); await savePhotos(pc); }
     toast('Similar shots done'); go('project', { id }, true);
   }
