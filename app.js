@@ -195,6 +195,11 @@ function isHeic(head) {
   const b = new Uint8Array(head.slice(4, 12)); const brand = String.fromCharCode(...b);
   return /^ftyp(heic|heix|hevc|hevx|heim|heis|mif1|msf1)/.test(brand);
 }
+function dataUrlToBlob(u) {
+  const i = u.indexOf(','), bin = atob(u.slice(i + 1)), out = new Uint8Array(bin.length);
+  for (let k = 0; k < bin.length; k++) out[k] = bin.charCodeAt(k);
+  return new Blob([out], { type: u.slice(5, u.indexOf(';')) });
+}
 async function processFile(f) {
   const head = await f.slice(0, 262144).arrayBuffer();
   if (isHeic(head) || /\.(heic|heif)$/i.test(f.name) || /hei[cf]/i.test(f.type)) { const e = new Error('HEIC photo'); e.reason = 'heic'; throw e; }
@@ -206,7 +211,9 @@ async function processFile(f) {
   const x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
   x.drawImage(dec.src, 0, 0, c.width, c.height);
   dec.src.close && dec.src.close(); if (dec.url) URL.revokeObjectURL(dec.url);
-  const thumb = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.82));
+  // make the thumbnail JPEG right away. (canvas.toBlob waits for the browser's idle time, which on Android
+  // can stall until the screen is touched.)
+  const thumb = dataUrlToBlob(c.toDataURL('image/jpeg', 0.82));
   // fingerprint (difference hash): shrink to 9x8 grey, compare neighbours
   const m = document.createElement('canvas'); m.width = 36; m.height = 32;
   const mx = m.getContext('2d'); mx.imageSmoothingQuality = 'high'; mx.drawImage(c, 0, 0, 36, 32);
@@ -229,6 +236,8 @@ async function importFiles(files, opts, onProgress) {
   let failed = 0, added = 0, firstError = '', firstIsHeic = false;
   const reasons = { heic: 0, storage: 0, access: 0, decode: 0 };
   let lock = null; try { lock = await navigator.wakeLock?.request('screen'); } catch (e) { /* optional */ }
+  // keep the page redrawing while we work, so Chrome on Android never parks a step until the screen is touched
+  let beat = true; const tick = () => { if (beat) { document.body.style.setProperty('--beat', Math.random()); requestAnimationFrame(tick); } }; requestAnimationFrame(tick);
   for (let i = 0; i < files.length; i++) {
     onProgress(i, files.length);
     const f = files[i];
@@ -262,6 +271,7 @@ async function importFiles(files, opts, onProgress) {
     }
   }
   onProgress(files.length, files.length);
+  beat = false;
   try { lock && lock.release(); } catch (e) { /* ignore */ }
   if (!added) { p.batches--; await put('projects', p); }
   return { added, failed, reasons, firstError };
@@ -655,13 +665,15 @@ screens.swipe = async (root, { id }) => {
   const total = queue.length, undo = [], d0 = firstDay();
   const inQueue = new Set(queue.map(p => p.id));
   const groupOf = quickGroups(queue), handled = new Set();
-  let i = 0, busyAnim = false, inGroup = false;
+  let i = 0, busyAnim = false, inGroup = false, cur = null; // cur: what the top card shows
   const title = h('b'), sub = h('span', { class: 'muted', style: 'font-size:13px' });
   const barIn = h('div', { style: 'width:0' });
-  // two stacked cards: the photo you're deciding on, and the next one already waiting underneath
+  // two stacked cards: the one you're deciding on, and the next one already waiting underneath.
+  // A card shows one photo, or a whole group of similar shots as a grid.
   const mkCard = () => {
-    const img = h('img', { alt: '', decoding: 'async' }), tag = h('div', { class: 'tag' }), stamp = h('div', { class: 'stamp' });
-    return { el: h('div', { class: 'cardimg' }, img, tag, h('div', { class: 'tag r' }, 'Tap to zoom'), stamp), img, tag, stamp, pid: null, q: '' };
+    const img = h('img', { alt: '', decoding: 'async' }), grid = h('div', { class: 'cgrid', style: 'display:none' });
+    const tag = h('div', { class: 'tag' }), rtag = h('div', { class: 'tag r' }, 'Tap to zoom'), stamp = h('div', { class: 'stamp' });
+    return { el: h('div', { class: 'cardimg' }, img, grid, tag, rtag, stamp), img, grid, tag, rtag, stamp, key: null, q: '' };
   };
   let card = mkCard(), under = mkCard();
   const stage = h('div', { class: 'stage' }, under.el, card.el);
@@ -677,29 +689,62 @@ screens.swipe = async (root, { id }) => {
       h('button', { class: 'act keep', ...tap(() => decide('keep')) }, h('div', { class: 'c' }, '♥'), 'Keep')));
   const swipeEls = [...root.children];
 
-  // put photo p on card c: small version at once, sharp one after. A card never shows another photo meanwhile.
-  async function fill(c, p) {
-    if (!p) { c.pid = null; c.img.removeAttribute('src'); c.el.style.visibility = 'hidden'; return; }
-    c.el.style.visibility = '';
-    c.tag.textContent = `Batch ${p.batch} · ${timeOf(p.takenAt)}`;
-    if (c.pid === p.id) return;
-    c.pid = p.id; c.q = ''; c.img.removeAttribute('src');
-    const t = await thumbUrl(p.id); if (c.pid === p.id && c.q !== 'full') { c.img.src = t; c.q = 'thumb'; }
-    const u = await fullUrl(p.id); if (c.pid === p.id) { c.img.src = u; c.q = 'full'; }
-  }
   const nextOpen = from => { let j = from; while (j < total && queue[j].status !== 'new') j++; return j; };
-  function show() {
-    i = nextOpen(i);                       // photos already decided in a group are passed over
-    if (i >= total) return finish();
-    const p = queue[i], d = dayOf(p.takenAt, d0);
-    const g = groupOf.get(p.id);
-    if (g && !handled.has(g)) {            // a group of similar shots starts here: show them side by side
+  // what comes up at queue position j: a whole group of similar shots, or one photo
+  function itemAt(j) {
+    j = nextOpen(j);
+    if (j >= total) return null;
+    const p = queue[j], g = groupOf.get(p.id);
+    if (g && !handled.has(g)) {
       const members = g.filter(q => inQueue.has(q.id) ? q.status === 'new' : q.status === 'keep');
-      if (members.length > 1 && members.some(q => inQueue.has(q.id))) return showGroup(g, members);
-      handled.add(g);
+      if (members.length > 1 && members.some(q => inQueue.has(q.id))) return { j, p, g, members, key: 'g:' + members.map(q => q.id).join(',') };
     }
+    return { j, p, key: p.id };
+  }
+  function itemAfter(it) { // the next card after `it` (passing over the rest of its group)
+    if (!it) return null;
+    if (!it.g) return itemAt(it.j + 1);
+    const ids = new Set(it.members.map(q => q.id));
+    let j = it.j + 1;
+    while (j < total && (queue[j].status !== 'new' || ids.has(queue[j].id))) j++;
+    return itemAt(j);
+  }
+  // put an item on card c: a photo (small version at once, sharp one after) or a grid of similar shots
+  async function fill(c, it) {
+    if (!it) { c.key = null; c.img.removeAttribute('src'); c.grid.replaceChildren(); c.el.style.visibility = 'hidden'; return; }
+    c.el.style.visibility = '';
+    if (it.g) {
+      c.tag.textContent = `${it.members.length} similar shots · ${timeOf(it.members[0].takenAt)}`;
+      c.rtag.textContent = 'Tap to compare';
+      if (c.key === it.key) return;
+      c.key = it.key; c.img.removeAttribute('src'); c.img.style.display = 'none'; c.grid.style.display = '';
+      const shown = it.members.slice(0, 9), cols = shown.length <= 4 ? 2 : 3;
+      c.grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+      c.grid.style.gridTemplateRows = `repeat(${Math.ceil(shown.length / cols)}, minmax(0, 1fr))`;
+      c.grid.replaceChildren(...shown.map((q, k) => {
+        const cell = h('div', { class: 'cg' + (inQueue.has(q.id) ? '' : ' inalbum') }, thumbImg(q.id));
+        if (k === 8 && it.members.length > 9) cell.append(h('div', { class: 'cgmore' }, `+${it.members.length - 8}`));
+        const rest = shown.length % cols;   // last photo stretches over an otherwise empty corner
+        if (rest && k === shown.length - 1) cell.style.gridColumn = `span ${cols - rest + 1}`;
+        return cell;
+      }));
+      return;
+    }
+    const p = it.p;
+    c.tag.textContent = `Batch ${p.batch} · ${timeOf(p.takenAt)}`; c.rtag.textContent = 'Tap to zoom';
+    c.grid.style.display = 'none'; c.img.style.display = '';
+    if (c.key === p.id) return;
+    c.key = p.id; c.q = ''; c.img.removeAttribute('src');
+    const t = await thumbUrl(p.id); if (c.key === p.id && c.q !== 'full') { c.img.src = t; c.q = 'thumb'; }
+    const u = await fullUrl(p.id); if (c.key === p.id) { c.img.src = u; c.q = 'full'; }
+  }
+  function show() {
+    cur = itemAt(i);
+    if (!cur) { i = total; return finish(); }
+    i = cur.j;
+    const d = dayOf(cur.p.takenAt, d0);
     title.textContent = `Day ${d.n} · ${d.date}`;
-    sub.textContent = `${i + 1} of ${total} new`;
+    sub.textContent = `${i + 1} of ${total} new` + (cur.g ? ` · ${cur.members.length} similar` : '');
     barIn.style.width = (i / total * 100) + '%';
     undoBtn.disabled = !undo.length;
     card.el.style.zIndex = 2; under.el.style.zIndex = 1;
@@ -708,23 +753,19 @@ screens.swipe = async (root, { id }) => {
     card.el.style.transform = ''; card.el.style.opacity = '1';
     under.el.style.transform = UNDER; under.el.style.opacity = '1';
     setStamp(card, null); setStamp(under, null);
-    fill(card, p); fill(under, queue[nextOpen(i + 1)]);
+    fill(card, cur); fill(under, itemAfter(cur));
   }
-  function showGroup(g, members) {
+  // tapping a group card: the side-by-side page to pick the one(s) to keep right away
+  function showGroup(it) {
     inGroup = true;
     root.className = 'screen';
-    groupView(root, members, {
-      counter: `${i + 1} of ${total} new · similar shots`, skipLabel: 'One by one',
-      onUndo: undo.length ? () => { inGroup = false; root.className = 'swipe'; root.replaceChildren(...swipeEls); doUndo(); setTimeout(() => root.focus(), 50); } : null,
+    groupView(root, it.members, {
+      counter: `${it.j + 1} of ${total} new · similar shots`,
+      onBack: backToSwipe,
       onKeep: async sel => {
-        undo.push({ group: g, items: members.map(q => ({ p: q, prev: q.status, prevSim: q.simDone })) });
-        for (const q of members) { q.status = sel.has(q.id) ? 'keep' : 'skip'; q.simDone = true; }
-        await savePhotos(members); handled.add(g); backToSwipe();
-      },
-      onSkip: async () => {                // swipe these one by one, and don't group them again later
-        handled.add(g);
-        const fresh = members.filter(q => inQueue.has(q.id)); fresh.forEach(q => { q.simDone = true }); await savePhotos(fresh);
-        backToSwipe();
+        undo.push({ group: it.g, items: it.members.map(q => ({ p: q, prev: q.status, prevSim: q.simDone })) });
+        for (const q of it.members) { q.status = sel.has(q.id) ? 'keep' : 'skip'; q.simDone = true; }
+        await savePhotos(it.members); handled.add(it.g); backToSwipe();
       },
     });
   }
@@ -738,23 +779,32 @@ screens.swipe = async (root, { id }) => {
     c.stamp.textContent = STAMP[kind][0]; c.stamp.style.color = c.stamp.style.borderColor = STAMP[kind][1]; c.stamp.style.opacity = o;
   }
   async function decide(status, fromGesture) {
-    if (busyAnim || i >= total) return;
+    if (busyAnim || !cur) return;
     busyAnim = true;
-    const p = queue[i];
-    undo.push({ p, prev: p.status });
-    p.status = status;
-    savePhotos([p]);
+    if (cur.g) {
+      // a whole group at once. Kept groups wait for the similar-shots round, where you pick the best;
+      // maybes go to the maybe round one by one; skipped ones are gone.
+      const fresh = cur.members.filter(q => inQueue.has(q.id));
+      undo.push({ group: cur.g, items: fresh.map(q => ({ p: q, prev: q.status, prevSim: q.simDone })) });
+      for (const q of fresh) { q.status = status; q.simDone = status !== 'keep'; }
+      handled.add(cur.g);
+      savePhotos(fresh);
+    } else {
+      const p = cur.p;
+      undo.push({ p, prev: p.status });
+      p.status = status;
+      savePhotos([p]);
+    }
     const dx = status === 'keep' ? 1 : status === 'skip' ? -1 : 0;
     if (!fromGesture) setStamp(card, status, 1);
     card.el.style.transition = 'transform .22s ease-in, opacity .22s';
     card.el.style.transform = dx ? `translate(${dx * 120}%, 0) rotate(${dx * 12}deg)` : 'translate(0,-120%)';
     card.el.style.opacity = '0';
-    under.el.classList.remove('under');                  // the next photo comes forward
+    under.el.classList.remove('under');                  // the next card comes forward
     under.el.style.transition = 'transform .22s ease-out';
     under.el.style.transform = '';
     await sleep(220);
     [card, under] = [under, card];
-    i++;
     show();
     busyAnim = false;
   }
@@ -772,12 +822,15 @@ screens.swipe = async (root, { id }) => {
     i = queue.indexOf(u.p); show();
   }
   function finish() {
-    const done = queue.slice(0, total), c = counts(done);
+    const c = counts(queue), waiting = computeGroups().length;
     root.replaceChildren(h('div', { class: 'screen' },
       h('div', { class: 'top' }, back(), h('div'), h('div', { class: 'spacer' })),
       h('div', { class: 'empty' }, h('h2', {}, 'Quick pass done'),
-        h('p', { class: 'muted' }, `${c.keep} kept · ${c.maybe} maybe · ${c.skip} skipped`)),
-      h('div', { class: 'sticky' }, h('button', { class: 'btn primary', onclick: () => go('project', { id }, true) }, 'Continue'))));
+        h('p', { class: 'muted' }, `${c.keep} kept · ${c.maybe} maybe · ${c.skip} skipped`),
+        waiting ? h('p', { class: 'muted' }, `${plural(waiting, 'group')} of similar shots ${waiting === 1 ? 'is' : 'are'} waiting for you to pick the best.`) : null),
+      h('div', { class: 'sticky' },
+        waiting ? h('button', { class: 'btn primary', onclick: () => go('similar', { id }, true) }, `Pick from similar shots (${waiting})`) : null,
+        h('button', { class: 'btn ' + (waiting ? 'ghost small' : 'primary'), onclick: () => go('project', { id }, true) }, waiting ? 'Later · back to project' : 'Continue'))));
     root.className = 'screen';
   }
   // gestures
@@ -795,7 +848,12 @@ screens.swipe = async (root, { id }) => {
   });
   const end = e => {
     if (!down || e.pointerId !== pid) return; down = false;
-    if (!moved) { card.el.style.transform = ''; under.el.style.transform = UNDER; setStamp(card, null); openViewer([queue[i]], 0, { label: p => `${timeOf(p.takenAt)} · pinch to zoom` }); return; }
+    if (!moved) {
+      card.el.style.transform = ''; under.el.style.transform = UNDER; setStamp(card, null);
+      if (cur && cur.g) showGroup(cur);
+      else if (cur) openViewer([cur.p], 0, { label: p => `${timeOf(p.takenAt)} · pinch to zoom` });
+      return;
+    }
     if (-dy > 90 && -dy > Math.abs(dx)) decide('maybe', true);
     else if (dx > 90) decide('keep', true);
     else if (dx < -90) decide('skip', true);
@@ -821,7 +879,7 @@ const albumIcon = () => {
 };
 
 // the side-by-side page for one group of similar shots (used inside the quick pass and in the similar-shots round)
-function groupView(root, g, { counter, skipLabel, onKeep, onSkip, onUndo }) {
+function groupView(root, g, { counter, skipLabel, onKeep, onSkip, onUndo, onBack }) {
   const inAlbum = g.filter(p => p.simDone && p.status === 'keep');
   const sel = new Set(inAlbum.map(p => p.id));
   const tiles = new Map();
@@ -829,15 +887,17 @@ function groupView(root, g, { counter, skipLabel, onKeep, onSkip, onUndo }) {
   const keepBtn = h('button', { class: 'btn primary', ...tap(() => { if (sel.size) onKeep(sel); }) });
   const refresh = () => {
     for (const [pid, t] of tiles) t.classList.toggle('sel', sel.has(pid));
-    count.textContent = `${sel.size} selected · you can pick more than one`;
+    count.textContent = sel.size ? `${sel.size} selected · you can pick more than one` : 'Tick the one(s) you want to keep';
     keepBtn.disabled = !sel.size;
-    keepBtn.textContent = sel.size ? (sel.size === g.length ? 'Keep all' : 'Keep selected, drop the rest') : 'Select at least one';
+    keepBtn.textContent = !sel.size ? 'Select at least one' : sel.size === g.length ? 'Keep all' : 'Keep selected, drop the rest';
   };
   const toggle = p => { sel.has(p.id) ? sel.delete(p.id) : sel.add(p.id); refresh(); };
   const t0 = g[0].takenAt, d = dayOf(t0, firstDay());
   root.replaceChildren(...[
-    h('div', { class: 'top' }, back(), h('div', { class: 'muted', style: 'font-size:13px' }, counter),
-      h('button', { class: 'pill', ...tap(onSkip) }, skipLabel)),
+    h('div', { class: 'top' },
+      onBack ? h('button', { class: 'round', 'aria-label': 'Back to swiping', ...tap(onBack) }, '‹') : back(),
+      h('div', { class: 'muted', style: 'font-size:13px' }, counter),
+      onSkip ? h('button', { class: 'pill', ...tap(onSkip) }, skipLabel) : h('div', { class: 'spacer' })),
     h('div', {}, h('h2', {}, `${g.length} similar shots`),
       h('div', { class: 'sub' }, `Day ${d.n} · ${timeOf(t0)}. ` + (inAlbum.length ? `${inAlbum.length} already in your album (white frame), ${g.length - inAlbum.length} new. ` : '') + 'Tap a photo to see it full screen.')),
     onUndo ? h('button', { class: 'link', style: 'align-self:flex-start;margin:-10px 0 -6px;padding:0', ...tap(onUndo) }, '↶ Undo last swipe') : null,
